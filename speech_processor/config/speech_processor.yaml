@@ -19,12 +19,18 @@ stt_intent_node:
     pre_roll_ms: 500
     state_publish_hz: 5.0
     language: "zh"
-    provider_order: ["qwen_cloud", "sensevoice_local", "whisper_local"]
+    provider_order: ["elevenlabs", "whisper_local"]
 
     qwen_asr.base_url: "http://127.0.0.1:8001/v1/audio/transcriptions"
     qwen_asr.api_key: ""
     qwen_asr.timeout_sec: 5.0
     qwen_asr.model_name: "sensevoice"
+
+    # ElevenLabs Scribe (API key comes from ELEVENLABS_API_KEY, never from YAML)
+    elevenlabs.model_id: "scribe_v3"
+    elevenlabs.timeout_sec: 5.0
+    elevenlabs.language_code: "zh"
+    elevenlabs.tag_audio_events: false
 
     # SenseVoice local (sherpa-onnx, int8, CPU)
     sensevoice_local.model_path: "/home/jetson/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx"

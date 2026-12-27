@@ -5,6 +5,7 @@
 
 import io
 import json
+import os
 import queue
 import re
 import threading
@@ -127,6 +128,85 @@ class QwenASRProvider(ASRProvider):
 
         raise RuntimeError(
             f"Unable to extract transcript from Qwen response keys={list(payload.keys())}"
+        )
+
+
+class ElevenLabsASRProvider(ASRProvider):
+    """ElevenLabs Speech-to-Text (Scribe) REST provider.
+
+    API key is read from ELEVENLABS_API_KEY at request time and is never logged.
+    Failures raise so SttIntentNode._transcribe_with_fallback can try the next
+    provider (typically whisper_local).
+    """
+
+    API_URL = "https://api.elevenlabs.io/v1/speech-to-text"
+
+    def __init__(
+        self,
+        timeout_sec: float = 5.0,
+        model_id: str = "scribe_v3",
+        language_code: str = "",
+        tag_audio_events: bool = False,
+    ) -> None:
+        super().__init__(provider_name="elevenlabs", timeout_sec=timeout_sec)
+        self.model_id = model_id or "scribe_v3"
+        self.language_code = language_code
+        self.tag_audio_events = bool(tag_audio_events)
+
+    @staticmethod
+    def _read_api_key() -> str:
+        return os.environ.get("ELEVENLABS_API_KEY", "").strip()
+
+    def transcribe(
+        self, audio_bytes: bytes, sample_rate: int, language: str
+    ) -> ASRResult:
+        del sample_rate  # WAV payload already carries 16 kHz mono 16-bit audio
+        if requests is None:
+            raise RuntimeError("requests is required for ElevenLabsASRProvider")
+
+        api_key = self._read_api_key()
+        if not api_key:
+            raise RuntimeError("ELEVENLABS_API_KEY is missing or empty")
+
+        started = time.monotonic()
+        files = {"file": ("speech.wav", audio_bytes, "audio/wav")}
+        data = {
+            "model_id": self.model_id,
+            "tag_audio_events": "true" if self.tag_audio_events else "false",
+        }
+        language_code = (self.language_code or language or "").strip()
+        if language_code:
+            data["language_code"] = language_code
+
+        headers = {"xi-api-key": api_key}
+        response = requests.post(
+            self.API_URL,
+            data=data,
+            files=files,
+            headers=headers,
+            timeout=self.timeout_sec,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        text = self._extract_text(payload)
+        latency_ms = (time.monotonic() - started) * 1000.0
+        return ASRResult(
+            text=text,
+            provider=self.provider_name,
+            latency_ms=latency_ms,
+            raw=payload if isinstance(payload, dict) else None,
+        )
+
+    @staticmethod
+    def _extract_text(payload: Any) -> str:
+        if not isinstance(payload, dict):
+            raise RuntimeError("ElevenLabs response is not a JSON object")
+        value = payload.get("text")
+        if isinstance(value, str):
+            return value.strip()
+        raise RuntimeError(
+            "Unable to extract transcript from ElevenLabs response "
+            f"keys={list(payload.keys())}"
         )
 
 
@@ -484,7 +564,7 @@ class SttIntentNode(Node):
         self.declare_parameter("pre_roll_ms", 300)
         self.declare_parameter("state_publish_hz", 5.0)
         self.declare_parameter("language", "zh")
-        self.declare_parameter("provider_order", ["qwen_cloud", "sensevoice_local", "whisper_local"])
+        self.declare_parameter("provider_order", ["elevenlabs", "whisper_local"])
 
         self.declare_parameter("vad_event_topic", "/event/speech_activity")
         self.declare_parameter("state_topic", "/state/interaction/speech")
@@ -499,6 +579,11 @@ class SttIntentNode(Node):
         self.declare_parameter("qwen_asr.timeout_sec", 2.0)
         self.declare_parameter("qwen_asr.model_name", "qwen-asr")
         self.declare_parameter("qwen_asr.response_text_field", "text")
+
+        self.declare_parameter("elevenlabs.model_id", "scribe_v3")
+        self.declare_parameter("elevenlabs.timeout_sec", 5.0)
+        self.declare_parameter("elevenlabs.language_code", "")
+        self.declare_parameter("elevenlabs.tag_audio_events", False)
 
         self.declare_parameter("sensevoice_local.model_path",
                                "/home/jetson/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx")
@@ -553,6 +638,19 @@ class SttIntentNode(Node):
         self.qwen_model_name = str(self.get_parameter("qwen_asr.model_name").value)
         self.qwen_response_text_field = str(
             self.get_parameter("qwen_asr.response_text_field").value
+        )
+
+        self.elevenlabs_model_id = str(
+            self.get_parameter("elevenlabs.model_id").value
+        )
+        self.elevenlabs_timeout_sec = float(
+            self.get_parameter("elevenlabs.timeout_sec").value
+        )
+        self.elevenlabs_language_code = str(
+            self.get_parameter("elevenlabs.language_code").value
+        )
+        self.elevenlabs_tag_audio_events = bool(
+            self.get_parameter("elevenlabs.tag_audio_events").value
         )
 
         self.sensevoice_local_model_path = str(
@@ -615,6 +713,12 @@ class SttIntentNode(Node):
 
     def _build_providers(self) -> Dict[str, ASRProvider]:
         providers: Dict[str, ASRProvider] = {}
+        providers["elevenlabs"] = ElevenLabsASRProvider(
+            timeout_sec=self.elevenlabs_timeout_sec,
+            model_id=self.elevenlabs_model_id,
+            language_code=self.elevenlabs_language_code or self.language,
+            tag_audio_events=self.elevenlabs_tag_audio_events,
+        )
         providers["qwen_cloud"] = QwenASRProvider(
             base_url=self.qwen_base_url,
             api_key=self.qwen_api_key,
@@ -660,7 +764,7 @@ class SttIntentNode(Node):
         ]
         valid_order = [name for name in order if name in self.providers]
         if not valid_order:
-            valid_order = ["qwen_cloud", "whisper_local"]
+            valid_order = ["elevenlabs", "whisper_local"]
         return valid_order
 
     def _on_tts_playing(self, msg: Bool) -> None:
