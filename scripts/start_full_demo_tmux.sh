@@ -71,9 +71,12 @@ fi
 # （window 5）。歷史坑（6/12 真機）：預設值內嵌 '...' 時預設路徑能跑，但 .env
 # 來的值經 bash source 剝掉引號後，未加引號展開進 zsh pane → `[` glob 炸掉
 # → stt_intent_node 靜默死亡（zsh: no matches found）。
-ASR_PROVIDER_ORDER="${ASR_PROVIDER_ORDER:-[\"qwen_cloud\",\"sensevoice_local\",\"whisper_local\"]}"
+ASR_PROVIDER_ORDER="${ASR_PROVIDER_ORDER:-[\"elevenlabs\",\"whisper_local\"]}"
 QWEN_ASR_BASE_URL="${QWEN_ASR_BASE_URL:-http://127.0.0.1:8001/v1/audio/transcriptions}"
 QWEN_ASR_TIMEOUT="${QWEN_ASR_TIMEOUT:-3.0}"
+ELEVENLABS_ASR_MODEL_ID="${ELEVENLABS_ASR_MODEL_ID:-scribe_v3}"
+ELEVENLABS_ASR_TIMEOUT="${ELEVENLABS_ASR_TIMEOUT:-5.0}"
+ELEVENLABS_ASR_LANGUAGE_CODE="${ELEVENLABS_ASR_LANGUAGE_CODE:-zh}"
 INPUT_DEVICE="${INPUT_DEVICE:-24}"
 CHANNELS="${CHANNELS:-1}"
 CAPTURE_SAMPLE_RATE="${CAPTURE_SAMPLE_RATE:-48000}"
@@ -120,12 +123,24 @@ if ! curl -sf --max-time 3 "$LLM_HEALTH_URL" >/dev/null 2>&1; then
   echo "[HINT] Ollama fallback will be used if enabled (ENABLE_LOCAL_LLM=$ENABLE_LOCAL_LLM)"
 fi
 
-# Preflight: SenseVoice ASR endpoint reachability
-ASR_HEALTH_URL="${QWEN_ASR_BASE_URL%/v1/audio/transcriptions}/health"
-echo "[preflight] Checking ASR endpoint: $ASR_HEALTH_URL ..."
-if ! curl -sf --max-time 3 "$ASR_HEALTH_URL" >/dev/null 2>&1; then
-  echo "[WARN] SenseVoice ASR unreachable — will fallback to local Whisper"
-  echo "[HINT] Start SSH tunnel: ssh -f -N -L 8001:localhost:8001 \$USER@<server>"
+# Preflight: ElevenLabs ASR key (never print the key value)
+if [[ "$ASR_PROVIDER_ORDER" == *elevenlabs* ]]; then
+  if [[ -z "${ELEVENLABS_API_KEY:-}" ]]; then
+    echo "[WARN] ELEVENLABS_API_KEY missing — ASR will fallback to local Whisper"
+    echo "[HINT] Set ELEVENLABS_API_KEY in $WORKDIR/.env"
+  else
+    echo "[preflight] ELEVENLABS_API_KEY is set"
+  fi
+fi
+
+# Preflight: SenseVoice ASR endpoint reachability (only if still in provider order)
+if [[ "$ASR_PROVIDER_ORDER" == *qwen_cloud* || "$ASR_PROVIDER_ORDER" == *sensevoice_cloud* ]]; then
+  ASR_HEALTH_URL="${QWEN_ASR_BASE_URL%/v1/audio/transcriptions}/health"
+  echo "[preflight] Checking ASR endpoint: $ASR_HEALTH_URL ..."
+  if ! curl -sf --max-time 3 "$ASR_HEALTH_URL" >/dev/null 2>&1; then
+    echo "[WARN] SenseVoice ASR unreachable — will fallback to local Whisper"
+    echo "[HINT] Start SSH tunnel: ssh -f -N -L 8001:localhost:8001 \$USER@<server>"
+  fi
 fi
 
 # === Phase 1: 基礎設施 ===
@@ -180,12 +195,15 @@ tmux send-keys -t "$SESSION:executive" \
 sleep 2
 
 # --- Window 5: ASR + Intent ---
-echo "[6/10] Starting stt_intent_node (SenseVoice + Whisper fallback, warmup ~12s)..."
+echo "[6/10] Starting stt_intent_node (ElevenLabs + Whisper fallback, warmup ~12s)..."
 tmux new-window -t "$SESSION" -n asr
 tmux send-keys -t "$SESSION:asr" \
   "$ROS_SETUP && \
   ros2 run speech_processor stt_intent_node --ros-args \
     -p provider_order:='$ASR_PROVIDER_ORDER' \
+    -p elevenlabs.model_id:=$ELEVENLABS_ASR_MODEL_ID \
+    -p elevenlabs.timeout_sec:=$ELEVENLABS_ASR_TIMEOUT \
+    -p elevenlabs.language_code:=$ELEVENLABS_ASR_LANGUAGE_CODE \
     -p qwen_asr.base_url:='$QWEN_ASR_BASE_URL' \
     -p qwen_asr.timeout_sec:=$QWEN_ASR_TIMEOUT \
     -p qwen_asr.model_name:=sensevoice \
@@ -303,7 +321,7 @@ echo "  camera    — D435 Camera"
 echo "  face      — Face Identity (YuNet 2023mar + SFace)"
 echo "  vision    — Gesture + Pose (Recognizer + MediaPipe CPU)"
 echo "  executive — Interaction Executive v0 (face/gesture/pose → action)"
-echo "  asr       — ASR + Intent (SenseVoice + Whisper fallback)"
+echo "  asr       — ASR + Intent (ElevenLabs + Whisper fallback)"
 echo "  tts       — TTS ($TTS_PROVIDER + ${LOCAL_PLAYBACK:+USB speaker}${LOCAL_PLAYBACK:-Megaphone})"
 echo "  llm       — LLM Bridge (speech → Cloud→Ollama→RuleBrain)"
 echo "  camtf     — Static TF: base_link → camera_link (D435)"
